@@ -10,4 +10,8 @@ public class UserModel {
     private String vehicleType;
     private boolean checkedIn;
     private UserMetadataModel metadata;
+    private String transferId;
+    private String alternativeHolder;
+    private String originalEmail;
+    private String confirmationConfidence;
 }

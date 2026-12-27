@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.quarkus.logging.Log;
 import io.smallrye.mutiny.Uni;
+import io.smallrye.mutiny.infrastructure.Infrastructure;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.NoContentException;
@@ -52,6 +53,12 @@ public class EventV1Service {
 
     @Inject
     MailerService mailerService;
+
+    @Inject
+    ReceiptOcrService receiptOcrService;
+
+    @Inject
+    ReceiptOcrQueue receiptOcrQueue;
 
     @Inject
     EventV1Service (DynamoDbEnhancedAsyncClient dynamoDbEnhancedAsyncClient){
@@ -491,7 +498,8 @@ public class EventV1Service {
                                         }
                                         return Uni.createFrom().voidItem();
                                     })
-                                    .call(() -> sendRegistrationEmailWithTimeout(userModelDB));
+                                    .call(() -> sendRegistrationEmailWithTimeout(userModelDB))
+                                    .call(() -> triggerReceiptOcrAsync(userModelDB.getEventName(), userModelDB.getUserEmail(), userModelDB));
                         }
                 ));
     }
@@ -844,6 +852,94 @@ public class EventV1Service {
                 .combinedWith((unused, unused2) -> null);
     }
 
+
+
+    public Uni<List<UserModel>> listUsersByEvent(String event) {
+        QueryConditional queryConditional = QueryConditional.keyEqualTo(Key.builder().partitionValue(event).build());
+        return Uni.createFrom().completionStage(() -> {
+            CompletableFuture<List<UserModel>> future = new CompletableFuture<>();
+            List<UserModel> result = new ArrayList<>();
+            userModelTable.query(r -> r.queryConditional(queryConditional))
+                    .subscribe(page -> {
+                        page.items().stream()
+                                .filter(u -> u.getUserEmail() != null
+                                        && !u.getUserEmail().startsWith("total")
+                                        && !u.getUserEmail().startsWith(CHECK_IN_COUNTER)
+                                        && !u.getUserEmail().startsWith(PAID_COUNTER)
+                                        && !u.getUserEmail().startsWith("idem#")
+                                        && !u.getUserEmail().equals(PARTICIPANTS_CHECKED_IN_COUNTER)
+                                        && !u.getUserEmail().equals(PARTICIPANTS_NOT_CHECKED_IN_COUNTER))
+                                .map(userModelDbTransform)
+                                .forEach(result::add);
+                    })
+                    .whenComplete((v, err) -> {
+                        if (err != null) future.completeExceptionally(err); else future.complete(result);
+                    });
+            return future;
+        });
+    }
+
+    private Uni<Void> triggerReceiptOcrAsync(String event, String email, UserModelDB userModelDB) {
+        try {
+            UserMetadataModel metadata = objectMapper.readValue(userModelDB.getMetadata(), UserMetadataModel.class);
+            if (metadata.getPaymentInfo() != null) {
+                String link = metadata.getPaymentInfo().getPaymentFile();
+                String fileId = receiptOcrService.extractFileIdFromLink(link);
+                if (fileId != null) {
+                    boolean enqueued = receiptOcrQueue.enqueue(event, email, fileId);
+                    if (!enqueued) {
+                        // Fallback dev sem SQS: processa em background na mesma instância
+                        processReceiptForUser(event, email).subscribe().with(
+                                u -> Log.info("OCR (fallback) concluído para " + email),
+                                e -> Log.error("OCR (fallback) falhou para " + email, e));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.warn("Falha ao disparar OCR para " + email, e);
+        }
+        return Uni.createFrom().voidItem();
+    }
+
+    public Uni<UserModel> processReceiptForUser(String event, String email) {
+        return getByEventAndEmail(event, email).onItem().transformToUni(userModel -> {
+            if (userModel == null || userModel.getMetadata() == null
+                    || userModel.getMetadata().getPaymentInfo() == null) {
+                return Uni.createFrom().item(userModel);
+            }
+            String link = userModel.getMetadata().getPaymentInfo().getPaymentFile();
+            String fileId = receiptOcrService.extractFileIdFromLink(link);
+            if (fileId == null) {
+                return Uni.createFrom().item(userModel);
+            }
+            return Uni.createFrom().item(fileId)
+                    .runSubscriptionOn(Infrastructure.getDefaultWorkerPool())
+                    .map(id -> receiptOcrService.processReceipt(id))
+                    .onItem().transformToUni(ocr -> {
+                        userModel.getMetadata().setReceiptOcr(ocr);
+                        if (userModel.getMetadata().getPaymentInfo() != null) {
+                            userModel.getMetadata().getPaymentInfo().setReceiptOcr(ocr);
+                        }
+                        addChangeHistoryEntry(userModel.getMetadata(), "RECEIPT_OCR_PROCESSED",
+                                "OCR receipt: " + ocr.getExtractedName() + " (confidence " + ocr.getConfidence() + ")");
+                        return Uni.createFrom()
+                                .completionStage(() -> userModelTable.putItem(userModelTransform(userModel)))
+                                .onItem().transform(v -> userModel);
+                    });
+        });
+    }
+
+    public Uni<Void> saveUserAndCounters(String event, UserModel userModel, boolean alreadyPaid) {
+        UserModelDB userModelDB = userModelTransform(userModel);
+        return Uni.createFrom().completionStage(() -> userModelTable.putItem(userModelDB))
+                .call(() -> {
+                    if (!alreadyPaid){
+                        return incrementOrDecrementPaidCounter(userModelTransform(userModel), true);
+                    }
+                    return Uni.createFrom().voidItem();
+                });
+    }
+
     final Function<UserModelDB, UserModel> userModelDbTransform = new Function<>() {
         @Override
         public UserModel apply(UserModelDB userModelDB) {
@@ -856,6 +952,10 @@ public class EventV1Service {
                 setUserEmail(userModelDB.getUserEmail());
                 setVehicleType(userModelDB.getVehicleType());
                 setCheckedIn(userModelDB.isCheckedIn());
+                setTransferId(userModelDB.getTransferId());
+                setAlternativeHolder(userModelDB.getAlternativeHolder());
+                setOriginalEmail(userModelDB.getOriginalEmail());
+                setConfirmationConfidence(userModelDB.getConfirmationConfidence());
                 try {
                     setMetadata(objectMapper.readValue(userModelDB.getMetadata(), UserMetadataModel.class));
                 } catch (JsonProcessingException e) {
@@ -956,6 +1056,10 @@ public class EventV1Service {
                 .checkedIn(userModel.isCheckedIn())
                 .vehicleType(userModel.getVehicleType())
                 .phoneNumber(userModel.getMetadata() != null ? userModel.getMetadata().getPhoneNumber() : null)
+                .transferId(userModel.getTransferId())
+                .alternativeHolder(userModel.getAlternativeHolder())
+                .originalEmail(userModel.getOriginalEmail())
+                .confirmationConfidence(userModel.getConfirmationConfidence())
                 .metadata(metadata).build();
     }
 
@@ -984,6 +1088,7 @@ public class EventV1Service {
                                             .filter(user -> user.getUserEmail() != null && !user.getUserEmail().startsWith("total") 
                                                     && !user.getUserEmail().startsWith(CHECK_IN_COUNTER) 
                                                     && !user.getUserEmail().startsWith(PAID_COUNTER)
+                                                    && !user.getUserEmail().startsWith("idem#")
                                                     && !user.getUserEmail().equals(PARTICIPANTS_CHECKED_IN_COUNTER)
                                                     && !user.getUserEmail().equals(PARTICIPANTS_NOT_CHECKED_IN_COUNTER))
                                             .forEach(allUsers::add);

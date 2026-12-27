@@ -15,6 +15,7 @@ public class UserMetadataModel {
     private CheckIn checkIn;
     private String rawWebhook;
     private PaymentInfo paymentInfo;
+    private ReceiptOcr receiptOcr;
     private String comment;
     /**
      * @deprecated Use changeHistory instead. This field is maintained for backward compatibility.

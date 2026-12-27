@@ -17,6 +17,11 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
+
+import java.util.List;
+import org.jlopezinc.model.BankTransferBlock;
+import org.jlopezinc.model.ConfirmPaymentRequest;
+import org.jlopezinc.model.ConfirmPaymentResponse;
 import org.jlopezinc.model.CountersModel;
 import org.jlopezinc.model.PaymentInfo;
 import org.jlopezinc.model.ReconcileCountersResponse;
@@ -26,6 +31,7 @@ import org.jlopezinc.model.UserModel;
 @ApplicationScoped
 @Authenticated
 public class V1Resource {
+
     private static final String HARD_KEY = "7KVjU7bQmy";
 
     @Inject
@@ -34,6 +40,17 @@ public class V1Resource {
     @Inject
     EventV1Service eventV1Service;
 
+    @Inject
+    PaymentReconciliationService paymentReconciliationService;
+
+    @Inject
+    BankStatementParserService bankStatementParserService;
+
+    @Inject
+    MatchingService matchingService;
+
+    @Inject
+    ReceiptOcrService receiptOcrService;
 
     @GET
     @Path("/{event}/{email}")
@@ -88,7 +105,6 @@ public class V1Resource {
         return eventV1Service.register(event, body);
     }
 
-
     @POST
     @Path("/{event}/{email}/payment")
     @Consumes(MediaType.APPLICATION_JSON)
@@ -101,6 +117,24 @@ public class V1Resource {
         return eventV1Service.updatePaymentInfo(event, email, body);
     }
 
+    @POST
+    @Path("/{event}/{email}/confirm-payment")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    @PermitAll
+    public Uni<ConfirmPaymentResponse> confirmPayment(@PathParam("event") String event,
+                                                      @HeaderParam("x-api-key") String key,
+                                                      @PathParam("email") String email,
+                                                      ConfirmPaymentRequest request) {
+        if (!HARD_KEY.equals(key)){
+            ConfirmPaymentResponse resp = new ConfirmPaymentResponse();
+            resp.setStatus("401");
+            resp.setMessage("Chave errada");
+            return Uni.createFrom().item(resp);
+        }
+        return paymentReconciliationService.confirmPayment(event, email, request);
+    }
+
     @DELETE
     @Path("/{event}/{email}")
     @Produces(MediaType.APPLICATION_JSON)
@@ -109,12 +143,8 @@ public class V1Resource {
         return  eventV1Service.cancelCheckInByEventAndEmail(event, email, cognitoUser);
     }
 
-    private String getCognitoUser(){
-        return securityIdentity.getPrincipal().getName();
-    }
-
     @POST
-    @Path("/{event}/{email}/sendEmail/{template}")
+    @Path("/{event}/sendEmail/{template}")
     @Produces(MediaType.APPLICATION_JSON)
     @PermitAll
     public Uni<Void> sendEmailToUser(@PathParam("event") String event, @HeaderParam("x-api-key") String key,
@@ -145,4 +175,56 @@ public class V1Resource {
         return eventV1Service.reconcileCounters(eventId);
     }
 
+
+    @GET
+    @Path("/{event}/users")
+    @Produces(MediaType.APPLICATION_JSON)
+    @PermitAll
+    public Uni<List<UserModel>> listUsers(@PathParam("event") String event,
+                                          @HeaderParam("x-api-key") String key) {
+        if (!HARD_KEY.equals(key)) {
+            throw new UnauthorizedException();
+        }
+        return eventV1Service.listUsersByEvent(event);
+    }
+
+    @POST
+    @Path("/{event}/statement/analyze")
+    @Consumes(MediaType.TEXT_PLAIN)
+    @Produces(MediaType.APPLICATION_JSON)
+    @PermitAll
+    public Uni<List<BankTransferBlock>> analyzeStatement(@PathParam("event") String event,
+                                                          @HeaderParam("x-api-key") String key,
+                                                          String csvContent) {
+        if (!HARD_KEY.equals(key)) {
+            throw new UnauthorizedException();
+        }
+        List<BankTransferBlock> blocks = bankStatementParserService.parseCsv(csvContent);
+        return eventV1Service.listUsersByEvent(event).map(users -> {
+            for (BankTransferBlock block : blocks) {
+                if (Boolean.TRUE.equals(block.getIsDuplicate()) || Boolean.TRUE.equals(block.getIsFractionLine())) {
+                    continue;
+                }
+                block.setCandidates(matchingService.findCandidates(block, users));
+            }
+            return blocks;
+        });
+    }
+
+    @POST
+    @Path("/{event}/{email}/process-receipt")
+    @Produces(MediaType.APPLICATION_JSON)
+    @PermitAll
+    public Uni<UserModel> processReceipt(@PathParam("event") String event,
+                                         @HeaderParam("x-api-key") String key,
+                                         @PathParam("email") String email) {
+        if (!HARD_KEY.equals(key)) {
+            throw new UnauthorizedException();
+        }
+        return eventV1Service.processReceiptForUser(event, email);
+    }
+
+    private String getCognitoUser(){
+        return securityIdentity.getPrincipal().getName();
+    }
 }

@@ -8,6 +8,73 @@
         - "*/*"
 
   Resources:
+    ReceiptOcrQueueDLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: events-register-receipt-ocr-dlq
+        MessageRetentionPeriod: 1209600
+
+    ReceiptOcrQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: events-register-receipt-ocr
+        VisibilityTimeout: 720
+        MessageRetentionPeriod: 345600
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt ReceiptOcrQueueDLQ.Arn
+          maxReceiveCount: 3
+
+    ReceiptOcrWorker:
+      Type: AWS::Serverless::Function
+      Properties:
+        Description: Consome SQS receipt-ocr e chama o endpoint process-receipt da API
+        Runtime: python3.12
+        Handler: index.handler
+        Timeout: 120
+        MemorySize: 128
+        Policies:
+          - AWSLambdaBasicExecutionRole
+        Environment:
+          Variables:
+            API_URL: !Sub 'https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+            API_KEY: 7KVjU7bQmy
+        InlineCode: |
+          import json
+          import os
+          import urllib.request
+
+          API_URL = os.environ["API_URL"].rstrip("/")
+          API_KEY = os.environ["API_KEY"]
+
+          def handler(event, context):
+              for rec in event.get("Records", []):
+                  try:
+                      body = json.loads(rec["body"])
+                  except Exception:
+                      print("mensagem inválida:", rec.get("body"))
+                      continue
+                  event_name = body.get("event")
+                  email = body.get("email")
+                  if not event_name or not email:
+                      print("mensagem sem event/email:", body)
+                      continue
+                  url = f"{API_URL}/v1/{event_name}/{email}/process-receipt"
+                  req = urllib.request.Request(url, method="POST",
+                                               headers={"x-api-key": API_KEY})
+                  try:
+                      with urllib.request.urlopen(req, timeout=110) as r:
+                          print("OCR ok", email, r.status)
+                  except Exception as e:
+                      print("OCR erro", email, repr(e))
+                      raise
+              return {"ok": True}
+        Events:
+          ReceiptOcrQueueEvent:
+            Type: SQS
+            Properties:
+              Queue: !GetAtt ReceiptOcrQueue.Arn
+              BatchSize: 1
+
     EventsregisterNative:
       Type: AWS::Serverless::Function
       Properties:
@@ -24,10 +91,18 @@
                 - ses:SendEmail
                 - ses:SendRawEmail
               Resource: "*"
-        Timeout: 15
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+              Resource: !GetAtt ReceiptOcrQueue.Arn
+        Timeout: 60
         Environment:
           Variables:
             DISABLE_SIGNAL_HANDLERS: true
+            RECEIPT_OCR_QUEUE_URL: !Ref ReceiptOcrQueue
         Events:
           HttpApiEvent:
             Type: HttpApi
@@ -38,3 +113,8 @@
       Value: !Sub 'https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/'
       Export:
         Name: EventsregisterNativeApi
+    ReceiptOcrQueueUrl:
+      Description: SQS queue URL for async receipt OCR
+      Value: !Ref ReceiptOcrQueue
+      Export:
+        Name: ReceiptOcrQueueUrl

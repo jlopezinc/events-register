@@ -15,6 +15,10 @@ public class UserModelDB extends EventsRegisterDb {
     private String metadata;
     private boolean checkedIn;
     private String phoneNumber;
+    private String transferId;
+    private String alternativeHolder;
+    private String originalEmail;
+    private String confirmationConfidence;
 
     public UserModelDB() {
     }
@@ -42,5 +46,25 @@ public class UserModelDB extends EventsRegisterDb {
     @DynamoDbAttribute("phoneNumber")
     public String getPhoneNumber() {
         return phoneNumber;
+    }
+
+    @DynamoDbAttribute("transferId")
+    public String getTransferId() {
+        return transferId;
+    }
+
+    @DynamoDbAttribute("alternativeHolder")
+    public String getAlternativeHolder() {
+        return alternativeHolder;
+    }
+
+    @DynamoDbAttribute("originalEmail")
+    public String getOriginalEmail() {
+        return originalEmail;
+    }
+
+    @DynamoDbAttribute("confirmationConfidence")
+    public String getConfirmationConfidence() {
+        return confirmationConfidence;
     }
 }

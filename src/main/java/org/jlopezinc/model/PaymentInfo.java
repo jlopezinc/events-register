@@ -13,4 +13,10 @@ public class PaymentInfo {
     String byWho;
     Date confirmedAt;
     String paymentFile;
+    ReceiptOcr receiptOcr;
+    String transferId;
+    String alternativeHolder;     // "true" | "false" - donativo feito de conta que não tem o seu nome
+    String originalEmail;         // email do titular alternativo quando diferente
+    String confirmationConfidence; // ALTA | MEDIA | BAIXA
+    Boolean idempotencyProcessed;  // true se (email|transferId) já foi processado
 }
